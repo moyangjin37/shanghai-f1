@@ -1,0 +1,35 @@
+{
+  "id": "./",
+  "name": "上海F1 · AMG ONE",
+  "short_name": "上海F1",
+  "description": "上海国际赛车场 AMG ONE 驾驶模拟，内置 40 条赛道，支持离线游玩与互联网联机。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "start_url": "./index.html?source=pwa",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "background_color": "#07101a",
+  "theme_color": "#0b1724",
+  "categories": ["games", "sports"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

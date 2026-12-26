@@ -1,0 +1,18 @@
+EasyTier Android JNI core
+=========================
+
+This application bundles the unmodified EasyTier Android JNI library:
+
+  libeasytier_android_jni.so
+  EasyTier version 2.6.4 (2.6.4-164e2db6~)
+  Source: https://github.com/EasyTier/EasyTier (tag v2.6.4)
+  Upstream Android JNI: https://github.com/EasyTier/EasyTier/tree/v2.6.4/easytier-contrib/easytier-android-jni
+  Prebuilt used: https://github.com/xihale/easytier-android/releases/tag/jni-20261218-164e2db
+  SHA-256 of the prebuilt file: df2f314901a1e2343a912c9693460c3bfc0bb545d5a4bb8d8d312971b450cc11
+
+EasyTier is licensed under the GNU Lesser General Public License v3.0
+(LGPL-3.0). The complete license text is in EASYTier_LICENSE.txt.
+
+The native library is packaged as a separate shared library and is used
+through the Java wrapper in com.easytier.jni.EasyTierJNI. The source code of
+EasyTier 2.6.4 is available from the URL above.

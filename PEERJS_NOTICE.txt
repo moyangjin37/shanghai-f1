@@ -1,0 +1,4 @@
+PeerJS 1.5.5 is vendored for the optional internet multiplayer mode.
+Source: https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js
+License: MIT; see PEERJS_LICENSE.txt.
+The file is loaded only after the player opens the multiplayer menu.

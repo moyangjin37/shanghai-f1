@@ -1,0 +1,9 @@
+MQTT.js 5.18.1 is vendored for the EMQX Serverless room directory (3.5.1+)
+and the legacy browser/iPhone internet relay room.
+Source: https://www.npmjs.com/package/mqtt/v/5.18.1 (dist/mqtt.min.js)
+License: MIT; see MQTTJS_LICENSE.md.
+The file is loaded on demand by mp.js when a room service is needed.
+The Android built-in room keeps only a small retained room record (room code
+and host overlay IP) on an EMQX Serverless broker account; game data is not
+sent through that directory. The legacy relay mode forwards room messages.
+The broker is not operated by this project.
