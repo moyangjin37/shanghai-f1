@@ -8908,7 +8908,13 @@
 
         // Checkpoint detection
         const ncp = checkpoints[nextCp];
-        if (Math.hypot(cs.x - ncp.pos.x, cs.z - ncp.pos.z) < ROAD_W * 0.8) {
+        // The green P3 tyre-change box doubles as the pit-lane lap checkpoint.
+        // A car that pits after checkpoint 11 misses the normal start/finish
+        // gate because the pit lane is outside the main checkpoint radius.
+        // Touching P3 while checkpoint 0 is pending completes that lap once;
+        // advancing nextCp below prevents it from counting again while parked.
+        const touchedP3Box = nextCp === 0 && pitInfo.box;
+        if (touchedP3Box || Math.hypot(cs.x - ncp.pos.x, cs.z - ncp.pos.z) < ROAD_W * 0.8) {
           const completedLap = nextCp === 0;
           cs.totalScore += 500;
           ui.hudScore.textContent = cs.totalScore;

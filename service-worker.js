@@ -1,7 +1,7 @@
 /* Offline cache for the iPhone/PWA build of 上海F1. */
 'use strict';
 
-const CACHE_NAME = 'amg-one-pwa-3.5.18-ios.2';
+const CACHE_NAME = 'amg-one-pwa-3.5.19-ios.1';
 const PRECACHE = [
   './index.html',
   './game.html',
