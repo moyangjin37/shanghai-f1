@@ -16,6 +16,46 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <title>上海 F1 国际赛车场 · AMG ONE 驾驶物理升级版</title>
   <script src="./three.min.js"></script>
+  <script>
+    // iOS Safari silently stalls when dozens of embedded glTF textures decode at once.
+    // Limit createImageBitmap to two in-flight decodes for this page. Keeping the wrapper
+    // here (instead of only in GLTFLoader) means an already-installed PWA still gets the
+    // fix on its first launch after index/game.html is refreshed, even if the old service
+    // worker serves the previous GLTFLoader from its cache.
+    (function () {
+      const ua = navigator.userAgent || '';
+      const isIOS = /iPhone|iPad|iPod/.test(ua)
+        || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+      if (!isIOS || typeof window.createImageBitmap !== 'function') return;
+      if (window.createImageBitmap.__f1Limited) return;
+      const LIMIT = 2;
+      const pending = [];
+      let active = 0;
+      const source = window.createImageBitmap.bind(window);
+      function pump() {
+        while (active < LIMIT && pending.length) {
+          const job = pending.shift();
+          active++;
+          let result;
+          try { result = source.apply(window, job.args); }
+          catch (err) { active--; job.reject(err); continue; }
+          Promise.resolve(result).then((bitmap) => {
+            active--; job.resolve(bitmap); pump();
+          }, (err) => {
+            active--; job.reject(err); pump();
+          });
+        }
+      }
+      const limited = function (...args) {
+        return new Promise((resolve, reject) => {
+          pending.push({ args, resolve, reject });
+          pump();
+        });
+      };
+      limited.__f1Limited = true;
+      window.createImageBitmap = limited;
+    })();
+  </script>
   <script src="./GLTFLoader.js"></script>
   <script src="./Pass.js"></script>
   <script src="./CopyShader.js"></script>

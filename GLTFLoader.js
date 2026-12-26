@@ -1,5 +1,73 @@
 ( function () {
 
+	// iOS Safari can silently stall when all embedded glTF textures are decoded
+	// at the same time (the AMG ONE GLB has 36). Decoding at most two images at
+	// once with a queue fixes the "loading forever" symptom; desktop keeps the
+	// original fully parallel path. Older iOS Safari also uses the image-element
+	// loader because its createImageBitmap implementation can fail on large PNGs.
+	const ioSafari = /iPhone|iPad|iPod/.test( navigator.userAgent )
+		|| ( navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1 );
+	const iosVersionMatch = /CPU (?:iPhone )?OS (\d+)[_.]/.exec( navigator.userAgent );
+	const iosMajorVersion = iosVersionMatch ? Number( iosVersionMatch[ 1 ] ) : null;
+	const IOS_TEXTURE_DECODE_LIMIT = 2;
+	const textureLoadQueue = [];
+	let activeTextureLoads = 0;
+
+	function loadTextureLimited( loader, url, onLoad, onError ) {
+
+		const start = function () {
+
+			activeTextureLoads ++;
+			let released = false;
+			const release = function () {
+
+				if ( released ) return;
+				released = true;
+				activeTextureLoads --;
+				const next = textureLoadQueue.shift();
+				if ( next ) next();
+
+			};
+			loader.load( url, function ( image ) {
+
+				try {
+
+					onLoad( image );
+
+				} finally {
+
+					release();
+
+				}
+
+			}, undefined, function ( error ) {
+
+				try {
+
+					onError( error );
+
+				} finally {
+
+					release();
+
+				}
+
+			} );
+
+		};
+
+		if ( ioSafari && activeTextureLoads >= IOS_TEXTURE_DECODE_LIMIT ) {
+
+			textureLoadQueue.push( start );
+
+		} else {
+
+			start();
+
+		}
+
+	}
+
 	class GLTFLoader extends THREE.Loader {
 
 		constructor( manager ) {
@@ -1740,7 +1808,11 @@
 			this.nodeNamesUsed = {}; // Use an THREE.ImageBitmapLoader if imageBitmaps are supported. Moves much of the
 			// expensive work of uploading a texture to the GPU off the main thread.
 
-			if ( typeof createImageBitmap !== 'undefined' && /Firefox/.test( navigator.userAgent ) === false ) {
+			const useImageBitmap = typeof createImageBitmap !== 'undefined'
+				&& /Firefox/.test( navigator.userAgent ) === false
+				&& ! ( ioSafari && iosMajorVersion !== null && iosMajorVersion < 17 );
+
+			if ( useImageBitmap ) {
 
 				this.textureLoader = new THREE.ImageBitmapLoader( this.options.manager );
 
@@ -2328,7 +2400,7 @@
 
 					}
 
-					loader.load( resolveURL( sourceURI, options.path ), onLoad, undefined, reject );
+					loadTextureLimited( loader, resolveURL( sourceURI, options.path ), onLoad, reject );
 
 				} );
 
