@@ -7,7 +7,11 @@
   // 找不到房主时再回退到旧的 PeerJS P2P 房间（用于兼容旧版本房主）。
   // 所有玩家必须连接同一个中继，避免房主和加入者落在不同节点而互相找不到。
   // 公共节点仅留作本地测试时的备选，不要和 Serverless 同时启用。
-  const RELAY_BROKERS = [];
+  // APK-only relay credentials live in relay-config.js. The public web build
+  // ships an empty config so the old MQTT credentials are not published.
+  const RELAY_BROKERS = Array.isArray(window.F1_RELAY_BROKERS)
+    ? window.F1_RELAY_BROKERS.filter(b => b && b.url)
+    : [];
   const RELAY_PREFIX = 'shf1mp/v1/';
   // One tiny retained MQTT record per room. A host is the only writer and
   // refreshes it; players read it once at join and once per reconnect.
@@ -18,6 +22,22 @@
   const DEFAULT_ROOM_SERVICE_PORT = 8765;
   const VIRTUAL_RECONNECT_WINDOW_MS = 120000;
   const VIRTUAL_RECONNECT_MAX_DELAY_MS = 8000;
+  // 方案 B：Android 房主用腾讯 IM 桥接网页玩家。Android 玩家仍走 EasyTier，
+  // 网页玩家只和房主手机单聊，再由房主把消息放进本机 WebSocket 中继。
+  const IM_APP_ID_DEFAULT = 1600181249;
+  const IM_APP_ID_KEY = 'f1ImAppId';
+  const IM_SECRET_KEY = 'f1ImSecret';
+  // 网页版地址固定在这里（不提供设置界面）；发布时由构建者填写。
+  const IM_WEB_URL_DEFAULT = 'https://moyangjin37.github.io/shanghai-f1/';
+  const IM_HOST_SIG_EXPIRE = 86400;
+  const IM_GUEST_SIG_EXPIRE = 86400;
+  const IM_HEARTBEAT_MS = 2500;
+  const IM_GUEST_STALE_MS = 30000;
+  const IM_GAME_MIN_INTERVAL_MS = 48;
+  const IM_SCRIPTS = {
+    sdk: './tencent-im.bundle.js',
+    usersig: './f1-usersig.bundle.js'
+  };
   const peerOptions = { config: { iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -35,6 +55,16 @@
   let roomHostIp = '', roomHostPort = 0, roomDirectoryActive = false, roomDirectoryTopic = '';
   let roomDirectoryClient = null, roomDirectoryTimer = null, roomDirectoryPublishing = false;
   let virtualReconnecting = false, virtualReconnectTimer = null, virtualReconnectAttempts = 0, virtualReconnectNotFound = 0, virtualReconnectStartedAt = 0;
+  let imState = 'off';              // off | starting | ready | error
+  let imStateMessage = '';
+  let imChat = null, imAppId = 0, imSecret = '';
+  let imUid = '', imHostUid = '';
+  let imInvites = [], imInviteSeq = 0;
+  let imGuests = new Map();         // host: 网页玩家 IM userID -> { seen }
+  let imHostTimer = null;
+  let imGameThrottle = new Map();   // host: 发送者 id -> 上次转发 game 的时间
+  let imLastGuestGameAt = 0;        // guest: 上次通过 IM 发送 game 的时间
+  let imDebugInbound = 0, imDebugOutbound = 0, imDebugLastSend = '';
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const circuitName = id => { const c = circuits.find(x => x.id === id); return c ? (c.nameZh || c.name) : id; };
@@ -83,6 +113,470 @@
     });
   }
 
+  // ---------- 腾讯 IM：Android 房主桥接网页玩家（方案 B） ----------
+  function imStoredSettings(){
+    const out = { appId: IM_APP_ID_DEFAULT, secret: '' };
+    try {
+      const rawApp = localStorage.getItem(IM_APP_ID_KEY);
+      if(rawApp && /^\d+$/.test(rawApp)) out.appId = Number(rawApp);
+      out.secret = localStorage.getItem(IM_SECRET_KEY) || '';
+    } catch(_) {}
+    return out;
+  }
+  function imSaveSettings(appId, secret){
+    try {
+      localStorage.setItem(IM_APP_ID_KEY, String(appId));
+      if(secret) localStorage.setItem(IM_SECRET_KEY, secret);
+    } catch(_) {}
+  }
+  function imInviteBaseUrl(){
+    if(/[?&]f1test=1(?:&|$)/.test(location.search) && typeof window.F1_IM_WEB_URL === 'string' && window.F1_IM_WEB_URL){
+      return window.F1_IM_WEB_URL;
+    }
+    return IM_WEB_URL_DEFAULT;
+  }
+  function imLoadSdk(){
+    return loadScript(IM_SCRIPTS.sdk, () => !!(window.TencentCloudChat && window.TencentCloudChat.create));
+  }
+  function imLoadUserSig(){
+    return loadScript(IM_SCRIPTS.usersig, () => !!(window.F1UserSig && window.F1UserSig.generate));
+  }
+  function imWaitReady(chat, timeoutMs){
+    return new Promise((resolve, reject) => {
+      const EVENT = window.TencentCloudChat.EVENT;
+      let settled = false;
+      const timer = setTimeout(() => finish(new Error('腾讯 IM 尚未就绪')), timeoutMs || 15000);
+      function onReady(){ finish(null); }
+      function finish(err){
+        if(settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { chat.off(EVENT.SDK_READY, onReady); } catch(_) {}
+        if(err) reject(err); else resolve();
+      }
+      try {
+        if(chat.isReady && chat.isReady()){ finish(null); return; }
+        chat.on(EVENT.SDK_READY, onReady);
+        if(chat.isReady && chat.isReady()) finish(null);
+      } catch(e) { finish(e); }
+    });
+  }
+  function imHostUidFor(code){ return 'f1host_' + String(code); }
+  function imGuestUidFor(n){ return 'f1web_' + roomCode + '_' + n; }
+  function b64uEncodeUtf8(str){
+    const bytes = new TextEncoder().encode(String(str));
+    let bin = '';
+    for(const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function b64uDecodeUtf8(str){
+    let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+    while(s.length % 4) s += '=';
+    const bin = atob(s);
+    const bytes = new Uint8Array(bin.length);
+    for(let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+  function imIsCustomMessage(msg){
+    try {
+      return !!msg && msg.type === window.TencentCloudChat.TYPES.MSG_CUSTOM
+        && msg.payload && typeof msg.payload.data === 'string';
+    } catch(_) { return false; }
+  }
+  function imIsGameRaw(raw){
+    return typeof raw === 'string' && raw.indexOf('"t":"game"') !== -1;
+  }
+  function imSdkSend(chat, raw, toUid){
+    if(!chat || !toUid || !window.TencentCloudChat) return Promise.reject(new Error('腾讯 IM 未登录'));
+    imDebugOutbound++;
+    try {
+      const msg = chat.createCustomMessage({
+        to: String(toUid),
+        conversationType: window.TencentCloudChat.TYPES.CONV_C2C,
+        payload: { data: String(raw) }
+      });
+      return chat.sendMessage(msg);
+    } catch(e) { return Promise.reject(e); }
+  }
+  function imConnFor(uid){
+    return {
+      im: true,
+      send(obj){
+        const raw = typeof obj === 'string' ? obj : JSON.stringify(obj);
+        if(imChat) imSdkSend(imChat, raw, uid).catch(() => {});
+      }
+    };
+  }
+  function imSendToHost(raw){
+    if(!imChat || !imHostUid) return;
+    imSdkSend(imChat, raw, imHostUid).then(r => { imDebugLastSend = 'ok code=' + (r && r.code); }, e => { imDebugLastSend = 'err ' + imErrorText(e); });
+  }
+  function imSendGame(raw){
+    const now = Date.now();
+    if(now - imLastGuestGameAt < IM_GAME_MIN_INTERVAL_MS) return;
+    imLastGuestGameAt = now;
+    imSendToHost(raw);
+  }
+  function imBroadcastToGuests(raw, excludeUid){
+    if(!imChat || !imGuests.size) return;
+    if(imIsGameRaw(raw)){
+      let from = '';
+      try { const m = JSON.parse(raw); from = String(m && m.from || ''); } catch(_) {}
+      if(!from) return;
+      const now = Date.now();
+      const last = imGameThrottle.get(from) || 0;
+      if(now - last < IM_GAME_MIN_INTERVAL_MS) return;
+      imGameThrottle.set(from, now);
+    }
+    for(const uid of Array.from(imGuests.keys())){
+      if(uid === excludeUid) continue;
+      imSdkSend(imChat, raw, uid).catch(() => {});
+    }
+  }
+  function imGuestInbound(from, raw){
+    if(!from || !roomCode || from.indexOf('f1web_' + roomCode + '_') !== 0) return;
+    let m;
+    try { m = JSON.parse(raw); } catch(_) { return; }
+    if(!m || typeof m.t !== 'string') return;
+    let g = imGuests.get(from);
+    if(m.t === 'hb'){
+      if(g) g.seen = Date.now();
+      const hp = players.find(x => x.id === from);
+      if(hp) hp.seen = Date.now();
+      return;
+    }
+    if(!g){
+      if(m.t !== 'hello') return;
+      g = { seen: Date.now() };
+      imGuests.set(from, g);
+    }
+    g.seen = Date.now();
+    if(m.id && String(m.id) !== from) return;
+    if(!m.id) m.id = from;
+    m.conn = imConnFor(from);
+    if(m.t === 'game'){
+      if(m.from !== from) return;
+      applyMessage(m);
+      if(ws && ws.readyState === WebSocket.OPEN) try { ws.send(raw); } catch(_) {}
+      imBroadcastToGuests(raw, from);
+      return;
+    }
+    hostHandle(m);
+    if(m.t === 'hello' && !players.some(p => p.id === from)) imGuests.delete(from);
+  }
+  function imOnSdkMessages(event){
+    const list = event && Array.isArray(event.data) ? event.data
+      : (Array.isArray(event) ? event : []);
+    for(const msg of list){
+      if(!imIsCustomMessage(msg)) continue;
+      imDebugInbound++;
+      const raw = msg.payload.data;
+      const from = String(msg.from || '');
+      if(transport === 'im' && !host){
+        if(from !== imHostUid) continue;
+        hostSeenAt = Date.now();
+        applyMessage(raw);
+      } else if(transport === 'lan' && host && imState === 'ready'){
+        imGuestInbound(from, raw);
+      }
+    }
+  }
+  function imOnKickedOut(event){
+    const reason = event && event.data && event.data.type ? String(event.data.type) : '';
+    if(transport === 'im' && !host){
+      exitRoom(false);
+      notice('腾讯 IM 登录已失效或账号在其他设备登录，请让房主重新生成邀请链接' + (reason ? '（' + reason + '）' : ''));
+      return;
+    }
+    if(transport === 'lan' && host){
+      if(imHostTimer){ clearInterval(imHostTimer); imHostTimer = null; }
+      imChat = null;
+      const removed = imRemoveAllGuests(false);
+      imState = 'error';
+      imStateMessage = '腾讯 IM 登录已失效，请重新启用';
+      if(removed && room) publish();
+      if(room && !started) lobby();
+    }
+  }
+  function imRemoveAllGuests(keepInvites){
+    const ids = new Set(imGuests.keys());
+    imGuests.clear();
+    if(!keepInvites){ imInvites = []; imInviteSeq = 0; }
+    if(!ids.size) return false;
+    const before = players.length;
+    players = players.filter(p => !ids.has(p.id));
+    return players.length !== before;
+  }
+  function pruneImGuests(){
+    if(!imGuests.size) return;
+    const now = Date.now();
+    let removed = false;
+    for(const [uid, g] of Array.from(imGuests)){
+      if(now - g.seen > IM_GUEST_STALE_MS){ imGuests.delete(uid); removed = true; }
+    }
+    if(!removed) return;
+    const before = players.length;
+    players = players.filter(p => !(p.id && String(p.id).indexOf('f1web_' + roomCode + '_') === 0) || imGuests.has(p.id));
+    if(players.length !== before) publish();
+  }
+  function startImHostTimer(){
+    if(imHostTimer){ clearInterval(imHostTimer); imHostTimer = null; }
+    imHostTimer = setInterval(() => {
+      if(imState !== 'ready' || !host) return;
+      if(me) publishRaw(JSON.stringify({ t:'hb', id: me.id }));
+      pruneImGuests();
+    }, IM_HEARTBEAT_MS);
+  }
+  function imErrorText(e){
+    if(!e) return '登录失败';
+    if(e.errorMessage) return String(e.errorMessage);
+    if(e.message) return String(e.message);
+    if(e.msg) return String(e.msg);
+    if(e.code) return '错误码 ' + e.code;
+    return '登录失败';
+  }
+  async function startImHost(){
+    if(!host || transport !== 'lan' || lanMode !== 'virtual' || !room) return;
+    if(imState === 'ready' || imState === 'starting') return;
+    const settings = imStoredSettings();
+    if(!settings.secret){
+      imState = 'error'; imStateMessage = '未保存 SecretKey，请先点“设置并启用”';
+      if(room && !started) lobby();
+      return;
+    }
+    const token = tokenSeq;
+    imState = 'starting'; imStateMessage = '';
+    imAppId = settings.appId; imSecret = settings.secret;
+    imUid = imHostUidFor(roomCode); imHostUid = imUid;
+    imGuests.clear(); imGameThrottle.clear();
+    if(room && !started) lobby();
+    let chat = null;
+    try {
+      await imLoadSdk();
+      await imLoadUserSig();
+      if(token !== tokenSeq || !host || transport !== 'lan' || !room) return;
+      const userSig = window.F1UserSig.generate(imAppId, imSecret, imUid, IM_HOST_SIG_EXPIRE);
+      chat = window.TencentCloudChat.create({ SDKAppID: imAppId });
+      await chat.login({ userID: imUid, userSig });
+      await imWaitReady(chat);
+      if(token !== tokenSeq || !host || transport !== 'lan' || !room){
+        try { chat.logout(); } catch(_) {}
+        return;
+      }
+      imChat = chat;
+      chat.on(window.TencentCloudChat.EVENT.MESSAGE_RECEIVED, imOnSdkMessages);
+      chat.on(window.TencentCloudChat.EVENT.KICKED_OUT, imOnKickedOut);
+      imState = 'ready';
+      imStateMessage = '';
+      startImHostTimer();
+      if(room && !started) lobby();
+    } catch(e) {
+      if(token !== tokenSeq) return;
+      if(chat){
+        try { chat.off(window.TencentCloudChat.EVENT.MESSAGE_RECEIVED, imOnSdkMessages); } catch(_) {}
+        try { chat.off(window.TencentCloudChat.EVENT.KICKED_OUT, imOnKickedOut); } catch(_) {}
+        try { chat.logout(); } catch(_) {}
+      }
+      imState = 'error';
+      imStateMessage = imErrorText(e);
+      if(room && !started) lobby();
+    }
+  }
+  function imStopHost(){
+    if(host && transport === 'lan' && imChat && imGuests.size){
+      const closed = JSON.stringify({ t:'closed', id: me ? me.id : '' });
+      for(const uid of Array.from(imGuests.keys())){
+        try { imSdkSend(imChat, closed, uid).catch(() => {}); } catch(_) {}
+      }
+    }
+    const chat = imChat;
+    imChat = null;
+    if(imHostTimer){ clearInterval(imHostTimer); imHostTimer = null; }
+    imState = 'off'; imStateMessage = '';
+    imRemoveAllGuests(false);
+    imGameThrottle.clear();
+    if(chat){
+      try { chat.off(window.TencentCloudChat.EVENT.MESSAGE_RECEIVED, imOnSdkMessages); } catch(_) {}
+      try { chat.off(window.TencentCloudChat.EVENT.KICKED_OUT, imOnKickedOut); } catch(_) {}
+      setTimeout(() => { try { chat.logout(); } catch(_) {} }, 700);
+    }
+    if(room){
+      publish();
+      if(!started) lobby();
+    }
+  }
+  function imOpenSettings(){
+    const s = imStoredSettings();
+    modal(`<h2>iPhone 网页玩家设置</h2>`
+      + `<p class="mp-note">腾讯 IM 信息只保存在这台安卓手机上，不写入网页。SecretKey 用于在手机上生成短期签名；网页版地址已经固定在版本里，不需要填写。</p>`
+      + `<div class="mp-row"><span class="mp-label">SDKAppID</span><input id="im-appid" inputmode="numeric" autocomplete="off" value="${esc(s.appId)}"></div>`
+      + `<div class="mp-row"><span class="mp-label">SecretKey</span><input id="im-secret" type="password" autocomplete="off" placeholder="${s.secret ? '已保存，留空不修改' : '粘贴 SecretKey'}"></div>`
+      + `<div class="mp-error" id="mp-error"></div>`
+      + `<div class="mp-row"><button class="mp-btn primary" id="im-setup-save" type="button">保存并启用</button><button class="mp-btn" id="im-setup-cancel" type="button">取消</button></div>`);
+    const cancel = document.getElementById('im-setup-cancel');
+    if(cancel) cancel.onclick = () => { if(room && !started) lobby(); };
+    const save = document.getElementById('im-setup-save');
+    if(save) save.onclick = () => {
+      const appEl = document.getElementById('im-appid');
+      const secEl = document.getElementById('im-secret');
+      const appId = Number(appEl ? appEl.value.trim() : '');
+      const secret = (secEl ? secEl.value.trim() : '') || s.secret;
+      if(!Number.isFinite(appId) || appId <= 0){ message('SDKAppID 不正确'); return; }
+      if(!secret){ message('请填写 SecretKey'); return; }
+      imSaveSettings(appId, secret);
+      if(room && !started) lobby();
+      startImHost();
+    };
+  }
+  async function imCopyText(text){
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      try { await navigator.clipboard.writeText(text); return true; } catch(_) {}
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch(_) { return false; }
+  }
+  function imShowInvite(idx){
+    const inv = imInvites[idx];
+    if(!inv) return;
+    modal(`<h2>邀请 ${esc(inv.label)}</h2>`
+      + `<p class="mp-note">用 iPhone 的 Safari 打开下面的链接。链接里包含该玩家的短期登录签名，只发给要邀请的人。</p>`
+      + `<textarea id="im-link" readonly rows="6" class="mp-link">${esc(inv.url)}</textarea>`
+      + `<div class="mp-row"><button class="mp-btn primary" id="im-link-copy" type="button">复制链接</button><button class="mp-btn" id="im-link-back" type="button">返回大厅</button></div>`
+      + `<div class="mp-error" id="mp-error"></div>`);
+    const ta = document.getElementById('im-link');
+    if(ta){ ta.focus(); ta.select(); }
+    const copy = document.getElementById('im-link-copy');
+    if(copy) copy.onclick = async () => { if(await imCopyText(inv.url)) message('邀请链接已复制'); else message('复制失败，请长按输入框全选复制'); };
+    const back = document.getElementById('im-link-back');
+    if(back) back.onclick = () => { if(room && !started) lobby(); };
+  }
+  async function imCopyInvite(idx){
+    const inv = imInvites[idx];
+    if(!inv) return;
+    const ok = await imCopyText(inv.url);
+    message(ok ? '邀请链接已复制，发给 iPhone 用 Safari 打开' : '复制失败，请点“查看”后手动复制');
+    if(!ok) imShowInvite(idx);
+  }
+  function imCreateInvite(){
+    if(imState !== 'ready' || !window.F1UserSig){ message('请先启用 iPhone 网页玩家'); return; }
+    const baseUrl = imInviteBaseUrl();
+    if(!baseUrl){ message('此版本未配置网页版地址，无法生成邀请'); return; }
+    if(players.length >= 4){ message('房间已满（最多 4 人）'); return; }
+    const n = ++imInviteSeq;
+    const uid = imGuestUidFor(n);
+    const sig = window.F1UserSig.generate(imAppId, imSecret, uid, IM_GUEST_SIG_EXPIRE);
+    const payload = b64uEncodeUtf8(JSON.stringify({
+      v: 1, app: imAppId, room: roomCode, host: imUid, uid, sig, name: '网页玩家' + n
+    }));
+    const url = baseUrl + (baseUrl.indexOf('?') >= 0 ? '&' : '?') + 'im=' + payload;
+    imInvites.push({ uid, label: '网页玩家 ' + n, url });
+    if(imInvites.length > 6) imInvites.shift();
+    lobby();
+    imCopyInvite(imInvites.length - 1);
+  }
+  function imLobbySection(){
+    const ready = imState === 'ready';
+    let line = '未启用';
+    if(imState === 'starting') line = '正在登录腾讯 IM…';
+    else if(imState === 'error') line = imStateMessage || '启用失败';
+    else if(ready) line = '已启用；Android 玩家走 EasyTier，iPhone 走本机 IM 桥接。';
+    let controls = '';
+    if(ready){
+      controls = `<div class="mp-row"><button class="mp-btn primary" id="mp-im-invite" type="button" ${players.length >= 4 ? 'disabled' : ''}>生成邀请链接</button><button class="mp-btn" id="mp-im-stop" type="button">关闭网页玩家</button></div>`;
+    } else if(imState !== 'starting'){
+      controls = `<div class="mp-row"><button class="mp-btn" id="mp-im-setup" type="button">${imState === 'error' ? '重新设置' : '设置并启用'}</button></div>`;
+    }
+    const list = ready && imInvites.length
+      ? `<div class="mp-invites">${imInvites.map((inv, i) => `<div class="mp-invite"><span>${esc(inv.label)}</span><button class="mp-btn" type="button" data-im-copy="${i}">复制链接</button><button class="mp-btn" type="button" data-im-view="${i}">查看</button></div>`).join('')}</div>`
+      : '';
+    const webNote = ready && !imInviteBaseUrl()
+      ? '<p class="mp-note">此版本未配置网页版地址，暂时无法生成邀请。</p>'
+      : '';
+    return `<hr><div class="mp-im-box"><p class="mp-note"><b>iPhone 网页玩家（腾讯 IM）</b>：${esc(line)}</p>${controls}${webNote}${list}<p class="mp-note">网页地址已固定在版本内不可修改；SecretKey 只保存在本机。</p></div>`;
+  }
+  function wireImLobby(){
+    const setup = document.getElementById('mp-im-setup');
+    if(setup) setup.onclick = imOpenSettings;
+    const invite = document.getElementById('mp-im-invite');
+    if(invite) invite.onclick = imCreateInvite;
+    const stop = document.getElementById('mp-im-stop');
+    if(stop) stop.onclick = imStopHost;
+    root.querySelectorAll('[data-im-copy]').forEach(b => {
+      b.onclick = () => imCopyInvite(Number(b.dataset.imCopy));
+    });
+    root.querySelectorAll('[data-im-view]').forEach(b => {
+      b.onclick = () => imShowInvite(Number(b.dataset.imView));
+    });
+  }
+  function imInviteFromLocation(){
+    try {
+      const params = new URLSearchParams(location.search);
+      const raw = params.get('im');
+      if(!raw) return null;
+      const inv = JSON.parse(b64uDecodeUtf8(raw));
+      if(!inv || inv.v !== 1) return null;
+      if(!/^\d{6}$/.test(String(inv.room || ''))) return null;
+      if(!inv.app || !inv.host || !inv.uid || !inv.sig) return null;
+      return inv;
+    } catch(_) { return null; }
+  }
+  function joinImInvite(inv){
+    const token = ++tokenSeq;
+    const appId = Number(inv.app);
+    if(!inv || !Number.isFinite(appId) || appId <= 0){
+      failCard('无法加入网页房间', '邀请链接无效');
+      return;
+    }
+    cleanup();
+    transport = 'im'; host = false; lanMode = ''; roomCode = String(inv.room);
+    imAppId = appId; imUid = String(inv.uid); imHostUid = String(inv.host);
+    imInviteSeq = 0; imInvites = [];
+    mode = 'free'; laps = 3; trackId = '';
+    me = assignPlayer(inv.name || defaultName(), false);
+    me.id = imUid;
+    waitingCard('正在加入网页房间…', '正在登录腾讯 IM…');
+    imState = 'starting';
+    imLoadSdk().then(() => {
+      if(token !== tokenSeq) return;
+      const chat = window.TencentCloudChat.create({ SDKAppID: appId });
+      return chat.login({ userID: imUid, userSig: String(inv.sig) }).then(() => imWaitReady(chat)).then(() => {
+        if(token !== tokenSeq){
+          try { chat.logout(); } catch(_) {}
+          return;
+        }
+        imChat = chat;
+        chat.on(window.TencentCloudChat.EVENT.MESSAGE_RECEIVED, imOnSdkMessages);
+        chat.on(window.TencentCloudChat.EVENT.KICKED_OUT, imOnKickedOut);
+        setWaiting('等待房主响应…');
+        return waitForReply(() => imSendToHost(JSON.stringify({ t:'hello', id: me.id, name: me.name })), 8000)
+          .then(result => {
+            if(token !== tokenSeq) return;
+            if(result.ok) return;
+            throw new Error(result.reason || '房主没有响应');
+          });
+      });
+    }).then(() => {
+      if(token !== tokenSeq) return;
+      // 房主会在 welcome 后立刻发送 state；由 applyMessage 打开游戏与大厅。
+    }).catch(e => {
+      if(token !== tokenSeq) return;
+      cleanup();
+      failCard('无法加入网页房间', imErrorText(e) || '腾讯 IM 登录失败', [
+        { label:'重试', run:() => joinImInvite(inv) }
+      ]);
+    });
+  }
+
   // ---------- 等待/失败弹窗：任何等待中的窗口都能取消，失败后都能关闭 ----------
   function waitingCard(title, text){
     modal(`<h2>${esc(title)}</h2><p id="mp-wait-text">${esc(text)}</p><div class="mp-error" id="mp-error"></div><div class="mp-row"><button class="mp-btn" id="mp-cancel-wait" type="button">取消</button></div>`);
@@ -118,6 +612,30 @@
     if(vlanWatchTimer){ clearInterval(vlanWatchTimer); vlanWatchTimer = null; }
     if(roomDirectoryTimer){ clearInterval(roomDirectoryTimer); roomDirectoryTimer = null; }
     if(virtualReconnectTimer){ clearTimeout(virtualReconnectTimer); virtualReconnectTimer = null; }
+    if(imHostTimer){ clearInterval(imHostTimer); imHostTimer = null; }
+    imGameThrottle.clear();
+    const imChatRef = imChat;
+    const wasImHost = host && transport === 'lan';
+    const imGuestIds = Array.from(imGuests.keys());
+    imChat = null;
+    if(imChatRef){
+      try {
+        if(window.TencentCloudChat){
+          imChatRef.off(window.TencentCloudChat.EVENT.MESSAGE_RECEIVED, imOnSdkMessages);
+          imChatRef.off(window.TencentCloudChat.EVENT.KICKED_OUT, imOnKickedOut);
+        }
+      } catch(_) {}
+      if(wasImHost && imGuestIds.length){
+        const closed = JSON.stringify({ t:'closed', id: me ? me.id : '' });
+        for(const uid of imGuestIds){
+          try { imSdkSend(imChatRef, closed, uid).catch(() => {}); } catch(_) {}
+        }
+      }
+      setTimeout(() => { try { imChatRef.logout(); } catch(_) {} }, 900);
+    }
+    imState = 'off'; imStateMessage = '';
+    imUid = ''; imHostUid = '';
+    imGuests.clear(); imInvites = []; imInviteSeq = 0; imLastGuestGameAt = 0;
     virtualReconnecting = false; virtualReconnectAttempts = 0; virtualReconnectNotFound = 0; virtualReconnectStartedAt = 0;
     roomDirectoryPublishing = false;
     const directoryClient = roomDirectoryClient;
@@ -159,6 +677,7 @@
       else { const c = peers.get('host'); if(c && c.open) try { c.send(msg); } catch(_) {} }
     }
     else if(transport === 'lan' && ws && ws.readyState === 1) try { ws.send(msg); } catch(_) {}
+    else if(transport === 'im') imSendToHost(msg);
   }
   function exitRoom(notify){
     if(notify && room) notifyRoomClosed();
@@ -185,13 +704,16 @@
       : `房间码：<b>${esc(roomCode)}</b>`;
     const channel = transport === 'relay'
       ? `中继 · ${brokerLabel || '在线中继'}`
-      : (transport === 'p2p' ? 'P2P 直连' : (virtualLan ? (roomDirectoryActive ? '内置虚拟局域网 · 房间目录' : '内置虚拟局域网') : '局域网直连'));
+      : (transport === 'p2p' ? 'P2P 直连'
+        : (transport === 'im' ? '腾讯 IM · 经房主手机'
+          : (virtualLan ? (roomDirectoryActive ? '内置虚拟局域网 · 房间目录' : '内置虚拟局域网') : '局域网直连')));
     const ready = players.find(p => p.id === me.id)?.ready;
     const allSet = !!players.length && players.every(p => p.ready && p.boot);
+    const imSection = (host && transport === 'lan' && lanMode === 'virtual') ? imLobbySection() : '';
     const hostStart = host
       ? `<div class="mp-start-row"><span class="mp-start-hint" aria-live="polite">${allSet ? '全员已准备，可以开始比赛。' : (ready ? '等待全员准备…' : '请先点“准备”，再开始比赛。')}</span><button class="mp-btn start" id="mp-start" type="button" ${allSet ? '' : 'disabled'}>开始游戏</button></div>`
       : `<p class="mp-wait-host" aria-live="polite">${allSet ? '全员已准备，等待房主开始比赛…' : '等待全员准备…'}</p>`;
-    modal(`<h2>联机大厅</h2><p>${addr}　·　${esc(circuitName(trackId))}　·　${mode === 'laps' ? laps + ' 圈比赛' : '自由同跑'}</p><p class="mp-note">通道：${esc(channel)}</p><div id="mp-player-list">${playerRows()}</div><p class="mp-note" id="mp-progress">${booted ? '游戏已加载，可以准备。' : '游戏加载中…'}</p>${hostStart}<div class="mp-row"><span class="mp-label">昵称</span><input id="mp-name-edit" maxlength="12" placeholder="输入你的昵称（最多 12 字）" value="${esc(me.name)}"><button class="mp-btn" id="mp-rename">保存昵称</button></div><div class="mp-row"><button class="mp-btn primary" id="mp-ready" ${booted ? '' : 'disabled'}>${ready ? '取消准备' : '准备'}</button><button class="mp-btn" id="mp-leave">退出房间</button></div><div class="mp-error" id="mp-error"></div>`);
+    modal(`<h2>联机大厅</h2><p>${addr}　·　${esc(circuitName(trackId))}　·　${mode === 'laps' ? laps + ' 圈比赛' : '自由同跑'}</p><p class="mp-note">通道：${esc(channel)}</p><div id="mp-player-list">${playerRows()}</div><p class="mp-note" id="mp-progress">${booted ? '游戏已加载，可以准备。' : '游戏加载中…'}</p>${hostStart}<div class="mp-row"><span class="mp-label">昵称</span><input id="mp-name-edit" maxlength="12" placeholder="输入你的昵称（最多 12 字）" value="${esc(me.name)}"><button class="mp-btn" id="mp-rename">保存昵称</button></div><div class="mp-row"><button class="mp-btn primary" id="mp-ready" ${booted ? '' : 'disabled'}>${ready ? '取消准备' : '准备'}</button><button class="mp-btn" id="mp-leave">退出房间</button></div>${imSection}<div class="mp-error" id="mp-error"></div>`);
     if(draft !== null){ const d = document.getElementById('mp-name-edit'); if(d) d.value = draft; }
     const rename = () => {
       const el = document.getElementById('mp-name-edit');
@@ -214,19 +736,25 @@
     document.getElementById('mp-leave').onclick = () => exitRoom(true);
     const startBtn = document.getElementById('mp-start');
     if(startBtn) startBtn.onclick = startRace;
+    wireImLobby();
   }
   function menu(){
     const lanAvailable = !!window.DshLan;
     const vlanAvailable = !!(window.DshLan && window.DshLan.virtualLanState && window.DshLan.startVirtualLanAt);
+    const relayAvailable = RELAY_BROKERS.length > 0;
     const intro = vlanAvailable
       ? '安卓内置联机：房主定时上传房间号和房主虚拟 IP；玩家只在加入和断线重连时查询一次房间目录，不持续轮询。游戏数据经 EasyTier 传输，不经过房间目录。不用注册，也不用逐台授权。'
-      : (lanAvailable ? '选择互联网房间或同一 Wi-Fi 局域网。' : '网页联机版正在准备中；当前可先单机游玩。');
+      : (lanAvailable
+        ? '选择互联网房间或同一 Wi-Fi 局域网。'
+        : (relayAvailable ? '选择互联网房间；局域网房间仅 Android 客户端支持。' : '网页玩家请让安卓房主生成邀请链接，再用 Safari 打开。'));
     const vlanSection = vlanAvailable
-      ? `<div class="mp-row"><button class="mp-btn primary" id="mp-vlan-create" type="button">创建房间</button><input id="mp-vlan-code" inputmode="numeric" maxlength="6" placeholder="6 位房间码"><button class="mp-btn" id="mp-vlan-join" type="button">加入房间</button></div><p class="mp-note">房间目录只保存房间号、房主虚拟 IP 和房间服务端口；房主每 45 秒更新一次。连接断开后会自动重新查询目录并重连。双方都要用 3.5.2+ 安卓版，iPhone 不能加入；首次会弹出一次系统“允许 VPN”。</p>`
+      ? `<div class="mp-row"><button class="mp-btn primary" id="mp-vlan-create" type="button">创建房间</button><input id="mp-vlan-code" inputmode="numeric" maxlength="6" placeholder="6 位房间码"><button class="mp-btn" id="mp-vlan-join" type="button">加入房间</button></div><p class="mp-note">房间目录只保存房间号、房主虚拟 IP 和房间服务端口；房主每 45 秒更新一次。连接断开后会自动重新查询目录并重连。双方都要用 3.5.2+ 安卓版；首次会弹出一次系统“允许 VPN”。房主还可在大厅里用腾讯 IM 邀请 iPhone 网页玩家（网页版需 HTTPS）。</p>`
       : '';
     const internetSection = vlanAvailable
       ? ''
-      : '<p class="mp-note">网页联机版正在准备中；当前可先单机游玩。正式联机请等 3.5.4 更新。</p>';
+      : (relayAvailable
+        ? `<div class="mp-row"><button class="mp-btn primary" id="mp-create" type="button">创建互联网房间</button><input id="mp-code" inputmode="numeric" maxlength="6" placeholder="6 位房间码"><button class="mp-btn" id="mp-join" type="button">加入</button></div><p class="mp-note">互联网房间经中继服务器转发，不用同一 Wi-Fi，也不依赖打洞；双方请使用最新版本。加入时如果找不到中继房主，会自动尝试旧版 P2P 房间。iPhone 网页玩家请让安卓房主生成邀请链接，再用 Safari 打开。</p>`
+        : '<p class="mp-note">这个网页版不带旧的互联网中继账号。要加入房间，请打开安卓房主生成的邀请链接。</p>');
     const lanSection = lanAvailable
       ? `<hr><p class="mp-note">同一 Wi-Fi（没有外网时也可用）</p><div class="mp-row"><button class="mp-btn primary" id="mp-lan-host" type="button">创建局域网主机</button><button class="mp-btn" id="mp-discover" type="button">搜索局域网</button></div><div class="mp-row"><input id="mp-address" placeholder="主机 IP:端口，例如 192.168.1.8:8765"><button class="mp-btn" id="mp-lan-join" type="button">手动加入</button></div><div class="mp-note" id="mp-found"></div>`
       : '';
@@ -263,6 +791,9 @@
       else { const c = peers.get('host'); if(c && c.open) try { c.send(raw); } catch(_) {} }
     } else if(transport === 'lan'){
       if(ws && ws.readyState === WebSocket.OPEN) try { ws.send(raw); } catch(_) {}
+      if(host && imState === 'ready') imBroadcastToGuests(raw);
+    } else if(transport === 'im'){
+      if(imIsGameRaw(raw)) imSendGame(raw); else imSendToHost(raw);
     }
   }
   function send(obj){
@@ -410,7 +941,11 @@
     else if(m.t === 'closed'){
       if(host){
         const p = players.find(x => x.id === m.id);
-        if(p && !p.isHost){ players = players.filter(x => x.id !== m.id); publish(); }
+        if(p && !p.isHost){
+          players = players.filter(x => x.id !== m.id);
+          imGuests.delete(m.id);
+          publish();
+        }
       } else {
         exitRoom(false);
         notice('房主已离开，房间关闭');
@@ -512,11 +1047,19 @@
   }
   function startHeartbeat(){
     if(heartbeatTimer){ clearInterval(heartbeatTimer); heartbeatTimer = null; }
-    if(transport !== 'relay') return;
+    if(transport !== 'relay' && transport !== 'im') return;
     heartbeatTimer = setInterval(() => {
       if(!room) return;
       if(me) publishRaw(JSON.stringify({ t:'hb', id: me.id }));
-      if(host){ pruneStalePlayers(); return; }
+      if(host){ if(transport === 'relay') pruneStalePlayers(); return; }
+      if(transport === 'im'){
+        if(hostSeenAt && Date.now() - hostSeenAt > 12000){
+          const t = tokenSeq;
+          exitRoom(false);
+          if(t === tokenSeq) notice('与房主的连接已中断，房间已关闭。');
+        }
+        return;
+      }
       if(mqttClient && mqttClient.connected && hostSeenAt && Date.now() - hostSeenAt > 12000){
         const t = tokenSeq;
         exitRoom(false);
@@ -1042,7 +1585,16 @@
       openFrame(); startRoomDirectoryHost(token); lobby(); publish();
       startVlanWatch(token);
     };
-    socket.onmessage = e => { if(token === tokenSeq && ws === socket) applyMessage(e.data); };
+    socket.onmessage = e => {
+      if(token !== tokenSeq || ws !== socket) return;
+      applyMessage(e.data);
+      // Android 玩家发来的 game 消息由本机中继转发给其他 Android 客户端；
+      // 房主还要把它镜像给通过腾讯 IM 进来的网页玩家。
+      if(host && lanMode === 'virtual' && imState === 'ready'){
+        let m; try { m = JSON.parse(e.data); } catch(_) {}
+        if(m && m.t === 'game') imBroadcastToGuests(e.data);
+      }
+    };
     socket.onerror = () => { if(token === tokenSeq && ws === socket && room) message('内置联机房间服务连接失败'); };
     socket.onclose = () => {
       if(token !== tokenSeq || ws !== socket) return;
@@ -1391,4 +1943,23 @@
   document.addEventListener('visibilitychange', () => { if(!document.hidden) refreshRoomDirectoryOnResume(); });
   window.addEventListener('online', refreshRoomDirectoryOnResume);
   document.getElementById('mp-entry').addEventListener('click', menu);
+  const pendingImInvite = imInviteFromLocation();
+  if(pendingImInvite){
+    setTimeout(() => { try { joinImInvite(pendingImInvite); } catch(_) {} }, 0);
+  }
+  if(new URLSearchParams(location.search).get('f1test') === '1'){
+    window.__F1MP = {
+      get state(){
+        return {
+          imState, imStateMessage, room, host, transport, roomCode, started,
+          imDebugInbound, imDebugOutbound, imDebugLastSend, imUid, imHostUid,
+          imGuests: Array.from(imGuests.keys()), players,
+          imInvites: imInvites.map(x => ({ uid:x.uid, label:x.label, url:x.url })),
+          me: me ? { id: me.id, name: me.name, isHost: me.isHost } : null
+        };
+      },
+      joinImInvite, startImHost, imOpenSettings, imCreateInvite,
+      imCopyInvite, imShowInvite, imStopHost, imInviteFromLocation
+    };
+  }
 })();

@@ -1,11 +1,12 @@
 /* Offline cache for the iPhone/PWA build of 上海F1. */
 'use strict';
 
-const CACHE_NAME = 'amg-one-pwa-3.5.3-flat.1';
+const CACHE_NAME = 'amg-one-pwa-3.5.4-ios.1';
 const PRECACHE = [
   './index.html',
   './game.html',
   './pwa.js',
+  './relay-config.js',
   './mp.js',
   './circuits.js',
   './pitdata.js',
@@ -15,6 +16,7 @@ const PRECACHE = [
   './GLTFLoader.js',
   './peerjs.min.js',
   './mqtt.min.js',
+  './tencent-im.bundle.js',
   './2023_mercedes-benz_amg_one.glb',
   './f1-logo.svg',
   './mb-logo.svg',
