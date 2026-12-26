@@ -60,11 +60,13 @@
   let imChat = null, imAppId = 0, imSecret = '';
   let imUid = '', imHostUid = '';
   let imInvites = [], imInviteSeq = 0;
+  let imInvitePending = false;
   let imGuests = new Map();         // host: 网页玩家 IM userID -> { seen }
   let imHostTimer = null;
   let imGameThrottle = new Map();   // host: 发送者 id -> 上次转发 game 的时间
   let imLastGuestGameAt = 0;        // guest: 上次通过 IM 发送 game 的时间
   let imDebugInbound = 0, imDebugOutbound = 0, imDebugLastSend = '';
+  let nativeIdleCleanupTimer = null;
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const circuitName = id => { const c = circuits.find(x => x.id === id); return c ? (c.nameZh || c.name) : id; };
@@ -114,8 +116,14 @@
   }
 
   // ---------- 腾讯 IM：Android 房主桥接网页玩家（方案 B） ----------
+  function imBuiltinSecret(){
+    try { return String(window.__F1_IM_SECRET_BUILTIN || '').trim(); }
+    catch(_) { return ''; }
+  }
   function imStoredSettings(){
-    const out = { appId: IM_APP_ID_DEFAULT, secret: '' };
+    const builtin = imBuiltinSecret();
+    const out = { appId: IM_APP_ID_DEFAULT, secret: builtin };
+    if(builtin) return out;
     try {
       const rawApp = localStorage.getItem(IM_APP_ID_KEY);
       if(rawApp && /^\d+$/.test(rawApp)) out.appId = Number(rawApp);
@@ -429,6 +437,9 @@
     };
   }
   async function imCopyText(text){
+    if(window.DshClipboard && typeof window.DshClipboard.copy === 'function'){
+      try { if(window.DshClipboard.copy(String(text))) return true; } catch(_) {}
+    }
     if(navigator.clipboard && navigator.clipboard.writeText){
       try { await navigator.clipboard.writeText(text); return true; } catch(_) {}
     }
@@ -484,15 +495,40 @@
     lobby();
     imCopyInvite(imInvites.length - 1);
   }
+  async function imInviteNow(){
+    if(!host || !room){ message('请先创建房间'); return; }
+    if(imState === 'ready'){ imCreateInvite(); return; }
+    if(imInvitePending) return;
+    imInvitePending = true;
+    try {
+      if(imState !== 'starting') startImHost();
+      const deadline = Date.now() + 25000;
+      while(Date.now() < deadline){
+        if(!host || !room) return;
+        if(imState === 'ready'){ imCreateInvite(); return; }
+        if(imState === 'error'){
+          message('生成失败：' + (imStateMessage || '腾讯 IM 登录失败'));
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+      message(imState === 'ready' ? '' : '腾讯 IM 登录还没完成，请稍后再点一次');
+    } finally {
+      imInvitePending = false;
+    }
+  }
   function imLobbySection(){
     const ready = imState === 'ready';
-    let line = '未启用';
-    if(imState === 'starting') line = '正在登录腾讯 IM…';
+    const builtin = !!imBuiltinSecret();
+    let line = builtin ? '点击下方按钮，自动生成并复制邀请链接。' : '未启用';
+    if(imState === 'starting') line = '正在登录腾讯 IM，登录后会自动生成并复制链接…';
     else if(imState === 'error') line = imStateMessage || '启用失败';
     else if(ready) line = '已启用；Android 玩家走 EasyTier，iPhone 走本机 IM 桥接。';
     let controls = '';
     if(ready){
-      controls = `<div class="mp-row"><button class="mp-btn primary" id="mp-im-invite" type="button" ${players.length >= 4 ? 'disabled' : ''}>生成邀请链接</button><button class="mp-btn" id="mp-im-stop" type="button">关闭网页玩家</button></div>`;
+      controls = `<div class="mp-row"><button class="mp-btn primary" id="mp-im-invite" type="button" ${players.length >= 4 ? 'disabled' : ''}>生成并复制邀请链接</button><button class="mp-btn" id="mp-im-stop" type="button">关闭网页玩家</button></div>`;
+    } else if(imState !== 'starting' && builtin){
+      controls = `<div class="mp-row"><button class="mp-btn primary" id="mp-im-invite" type="button" ${players.length >= 4 ? 'disabled' : ''}>${imState === 'error' ? '重试并生成链接' : '生成并复制邀请链接'}</button></div>`;
     } else if(imState !== 'starting'){
       controls = `<div class="mp-row"><button class="mp-btn" id="mp-im-setup" type="button">${imState === 'error' ? '重新设置' : '设置并启用'}</button></div>`;
     }
@@ -502,13 +538,16 @@
     const webNote = ready && !imInviteBaseUrl()
       ? '<p class="mp-note">此版本未配置网页版地址，暂时无法生成邀请。</p>'
       : '';
-    return `<hr><div class="mp-im-box"><p class="mp-note"><b>iPhone 网页玩家（腾讯 IM）</b>：${esc(line)}</p>${controls}${webNote}${list}<p class="mp-note">网页地址已固定在版本内不可修改；SecretKey 只保存在本机。</p></div>`;
+    const secretNote = builtin
+      ? 'SecretKey 已内置在本机安装包，无需填写；邀请链接里是短期签名，不是 SecretKey。'
+      : 'SecretKey 只保存在本机。';
+    return `<hr><div class="mp-im-box"><p class="mp-note"><b>iPhone 网页玩家（腾讯 IM）</b>：${esc(line)}</p>${controls}${webNote}${list}<p class="mp-note">网页地址已固定在版本内不可修改；${secretNote}</p></div>`;
   }
   function wireImLobby(){
     const setup = document.getElementById('mp-im-setup');
     if(setup) setup.onclick = imOpenSettings;
     const invite = document.getElementById('mp-im-invite');
-    if(invite) invite.onclick = imCreateInvite;
+    if(invite) invite.onclick = imInviteNow;
     const stop = document.getElementById('mp-im-stop');
     if(stop) stop.onclick = imStopHost;
     root.querySelectorAll('[data-im-copy]').forEach(b => {
@@ -845,7 +884,7 @@
     }
   });
   function toGame(msg){ if(!frame || !frame.contentWindow) return; frame.contentWindow.postMessage(msg, location.origin); }
-  function initMessage(){ return { source:'f1mp', type:'init', playerId:me.id, slot:me.slot, name:me.name, isHost:me.isHost, mode, laps, trackId, players }; }
+  function initMessage(){ return { source:'f1mp', type:'init', playerId:me.id, slot:me.slot, name:me.name, isHost:me.isHost, mode, laps, trackId, players, localNet:transport === 'lan' }; }
 
   function settleWelcome(result){
     const e = pendingWelcome;
@@ -1940,6 +1979,31 @@
   function refreshRoomDirectoryOnResume(){
     if(host && roomDirectoryPublishing && !document.hidden) publishRoomDirectoryRecord(tokenSeq);
   }
+  function ensureNativeVpnStoppedWhenIdle(){
+    if(nativeIdleCleanupTimer) return;
+    nativeIdleCleanupTimer = setInterval(() => {
+      // While a room is opening or active, transport is non-empty. An idle
+      // menu (or a page whose room state was lost) must never leave the
+      // native VPN/foreground notification behind.
+      if(room || transport) return;
+      if(!window.DshLan || !DshLan.virtualLanState) return;
+      let st = null;
+      try { st = JSON.parse(DshLan.virtualLanState()); } catch(_) { return; }
+      if(st && st.state && st.state !== 'stopped' && st.state !== 'error'){
+        try { DshLan.stopVirtualLan(); } catch(_) {}
+      }
+    }, 3000);
+  }
+  ensureNativeVpnStoppedWhenIdle();
+  window.addEventListener('pagehide', () => {
+    if(!window.DshLan) return;
+    if(transport === 'lan' && lanMode === 'virtual'){
+      try { DshLan.stopVirtualLan(); } catch(_) {}
+    }
+    if(transport === 'lan' && host){
+      try { DshLan.stopHost(); } catch(_) {}
+    }
+  });
   document.addEventListener('visibilitychange', () => { if(!document.hidden) refreshRoomDirectoryOnResume(); });
   window.addEventListener('online', refreshRoomDirectoryOnResume);
   document.getElementById('mp-entry').addEventListener('click', menu);
@@ -1952,13 +2016,14 @@
       get state(){
         return {
           imState, imStateMessage, room, host, transport, roomCode, started,
+          imHasBuiltinSecret: !!imBuiltinSecret(),
           imDebugInbound, imDebugOutbound, imDebugLastSend, imUid, imHostUid,
           imGuests: Array.from(imGuests.keys()), players,
           imInvites: imInvites.map(x => ({ uid:x.uid, label:x.label, url:x.url })),
           me: me ? { id: me.id, name: me.name, isHost: me.isHost } : null
         };
       },
-      joinImInvite, startImHost, imOpenSettings, imCreateInvite,
+      joinImInvite, startImHost, imOpenSettings, imCreateInvite, imInviteNow,
       imCopyInvite, imShowInvite, imStopHost, imInviteFromLocation
     };
   }
