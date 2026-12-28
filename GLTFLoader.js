@@ -2,23 +2,30 @@
 
 	// iOS Safari can silently stall when all embedded glTF textures are decoded
 	// at the same time (the AMG ONE GLB has 36). Decoding at most two images at
-	// once with a queue fixes the "loading forever" symptom; desktop keeps the
-	// original fully parallel path. Older iOS Safari also uses the image-element
-	// loader because its createImageBitmap implementation can fail on large PNGs.
+	// once keeps the decode pressure bounded. A stalled decode never rejects or
+	// fires a load callback on iOS, so every load also has a timeout: it frees
+	// the queue slot and lets the alternate image loader retry that texture.
+	// Without the timeout one missing callback can hold the queue forever.
+	// Desktop keeps the original fully parallel path. Older iOS Safari uses the
+	// image-element loader because its createImageBitmap implementation can fail
+	// on large PNGs.
 	const ioSafari = /iPhone|iPad|iPod/.test( navigator.userAgent )
 		|| ( navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1 );
 	const iosVersionMatch = /CPU (?:iPhone )?OS (\d+)[_.]/.exec( navigator.userAgent );
 	const iosMajorVersion = iosVersionMatch ? Number( iosVersionMatch[ 1 ] ) : null;
 	const IOS_TEXTURE_DECODE_LIMIT = 2;
+	const IOS_TEXTURE_LOAD_TIMEOUT_MS = 8000;
 	const textureLoadQueue = [];
 	let activeTextureLoads = 0;
 
-	function loadTextureLimited( loader, url, onLoad, onError ) {
+	function loadTextureLimited( loader, url, onLoad, onError, timeoutMs ) {
 
 		const start = function () {
 
 			activeTextureLoads ++;
 			let released = false;
+			let settled = false;
+			let timer = null;
 			const release = function () {
 
 				if ( released ) return;
@@ -28,7 +35,11 @@
 				if ( next ) next();
 
 			};
-			loader.load( url, function ( image ) {
+			const succeed = function ( image ) {
+
+				if ( settled ) return;
+				settled = true;
+				if ( timer !== null ) { clearTimeout( timer ); timer = null; }
 
 				try {
 
@@ -40,7 +51,12 @@
 
 				}
 
-			}, undefined, function ( error ) {
+			};
+			const fail = function ( error ) {
+
+				if ( settled ) return;
+				settled = true;
+				if ( timer !== null ) { clearTimeout( timer ); timer = null; }
 
 				try {
 
@@ -52,7 +68,28 @@
 
 				}
 
-			} );
+			};
+
+			if ( timeoutMs > 0 ) {
+
+				timer = setTimeout( function () {
+
+					timer = null;
+					fail( new Error( 'THREE.GLTFLoader: texture load timed out' ) );
+
+				}, timeoutMs );
+
+			}
+
+			try {
+
+				loader.load( url, succeed, undefined, fail );
+
+			} catch ( error ) {
+
+				fail( error );
+
+			}
 
 		};
 
@@ -1824,6 +1861,18 @@
 
 			this.textureLoader.setCrossOrigin( this.options.crossOrigin );
 			this.textureLoader.setRequestHeader( this.options.requestHeader );
+			// A second, independent loader lets a timed-out iOS texture be
+			// retried through the other image path instead of leaving the whole
+			// GLB pending on one silent decode failure. The image-element path
+			// is the safer fallback for the huge embedded paint texture.
+			this.textureLoaderFallback = null;
+			if ( ioSafari ) {
+
+				this.textureLoaderFallback = new THREE.TextureLoader( this.options.manager );
+				this.textureLoaderFallback.setCrossOrigin( this.options.crossOrigin );
+				this.textureLoaderFallback.setRequestHeader( this.options.requestHeader );
+
+			}
 			this.fileLoader = new THREE.FileLoader( this.options.manager );
 			this.fileLoader.setResponseType( 'arraybuffer' );
 
@@ -2388,19 +2437,79 @@
 
 				return new Promise( function ( resolve, reject ) {
 
-					let onLoad = resolve;
+					const url = resolveURL( sourceURI, options.path );
+					const fallback = ioSafari && loader === parser.textureLoader
+						? parser.textureLoaderFallback
+						: null;
+					let settled = false;
+					let fallbackStarted = false;
 
-					if ( loader.isImageBitmapLoader === true ) {
+					const finish = function ( usedLoader, image ) {
 
-						onLoad = function ( imageBitmap ) {
+						if ( settled ) return;
+						settled = true;
 
-							resolve( new THREE.CanvasTexture( imageBitmap ) );
+						if ( usedLoader.isImageBitmapLoader === true ) {
 
-						};
+							resolve( new THREE.CanvasTexture( image ) );
+
+						} else {
+
+							resolve( image );
+
+						}
+
+					};
+					const startFallback = function ( primaryError ) {
+
+						if ( settled || fallbackStarted ) return;
+						fallbackStarted = true;
+						if ( fallback === null ) {
+
+							settled = true;
+							reject( primaryError );
+							return;
+
+						}
+
+						loadTextureLimited( fallback, url, function ( image ) {
+
+							finish( fallback, image );
+
+						}, function ( fallbackError ) {
+
+							if ( settled ) return;
+							settled = true;
+							reject( fallbackError || primaryError );
+
+						}, IOS_TEXTURE_LOAD_TIMEOUT_MS );
+
+					};
+
+					if ( fallback === null ) {
+
+						// Desktop and other browsers keep the original path with
+						// no extra timer or retry overhead.
+						loadTextureLimited( loader, url, function ( image ) {
+
+							finish( loader, image );
+
+						}, reject );
+						return;
 
 					}
 
-					loadTextureLimited( loader, resolveURL( sourceURI, options.path ), onLoad, reject );
+					loadTextureLimited( loader, url, function ( image ) {
+
+						finish( loader, image );
+
+					}, function ( primaryError ) {
+
+						if ( settled ) return;
+						console.warn( 'GLTFLoader: retrying an iOS texture through the fallback loader.', primaryError );
+						startFallback( primaryError );
+
+					}, IOS_TEXTURE_LOAD_TIMEOUT_MS );
 
 				} );
 

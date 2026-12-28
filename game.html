@@ -1327,29 +1327,26 @@
       let mpLastResultsRender = 0;
       let mpResultsShown = false;
       let mpAllDone = false;
-      // Adaptive multiplayer network tiers for internet rooms. The local car
-      // only uploads as fast as the closest opponent needs; remote cars are
-      // then interpolated at 30 / 60 / 90 FPS depending on distance. Local
-      // rooms override this with 60 Hz upload and 120 FPS interpolation.
+      // Adaptive upload tiers for internet rooms. Native APK uploads cap at
+      // 90 Hz, and only the closest cars need that density. Visible remote
+      // cars are always interpolated at 120 FPS (off-screen stays at 30 FPS);
+      // distance no longer changes interpolation cadence, so a fast car cannot
+      // visibly step when it crosses an upload-tier threshold.
       // Distances are in game units (the map is 2x real metres).
       const MP_SEND_TIERS = [
-        { hz: 30, maxDist: 30 },    // nose-to-tail battle
-        { hz: 15, maxDist: 100 },   // close pack
-        { hz: 8,  maxDist: 250 },   // mid distance
-        { hz: 4,  maxDist: 500 },   // far
-        { hz: 1,  maxDist: Infinity } // nobody around: keep-alive only
+        { hz: 90, maxDist: 30 },    // nose-to-tail battle
+        { hz: 60, maxDist: 100 },   // close pack
+        { hz: 30, maxDist: 250 },   // mid distance
+        { hz: 15, maxDist: 500 },   // far
+        { hz: 5,  maxDist: Infinity } // nobody around: keep-alive only
       ];
-      const MP_INTERP_TIERS = [
-        { fps: 90, maxDist: 30 },
-        { fps: 60, maxDist: 100 },
-        { fps: 30, maxDist: Infinity }
-      ];
-      // Local rooms (same Wi-Fi / EasyTier) have enough bandwidth to send
-      // every car at 60 Hz. The display can then interpolate visible remote
-      // cars up to the device refresh rate (120 Hz on supported phones).
-      const MP_LOCAL_SEND_HZ = 60;
-      const MP_LOCAL_INTERP_FPS = 120;
-      const MP_LOCAL_SNAPSHOT_LIMIT = 8;
+      const MP_VISIBLE_INTERP_FPS = 120;
+      const MP_OFFSCREEN_INTERP_FPS = 30;
+      // Local rooms (same Wi-Fi / EasyTier) send at 120 Hz. The actual rate is
+      // still limited by the sender's render loop (60 Hz panels send at 60 Hz).
+      const MP_LOCAL_SEND_HZ = 120;
+      // Keep enough history to cover jitter at 90-120 Hz plus a tier switch.
+      const MP_SNAPSHOT_LIMIT = 8;
       const MP_TIER_HYSTERESIS = 0.15;
       let mpSendTier = MP_SEND_TIERS.length - 1;
       let mpSendHz = MP_SEND_TIERS[mpSendTier].hz;
@@ -6971,7 +6968,8 @@
             rpm: 0.08, throttle: 0, accel: 0
           },
           hasState: false, laps: 0, progress: 0, finished: false, finishTime: null, lastRecv: 0,
-          snapshots: [], recvInterval: 0, interpFps: 30, interpTier: 2, distance: Infinity,
+          snapshots: [], recvInterval: 0, recvJitter: 0, lastSampleT: 0,
+          interpFps: MP_VISIBLE_INTERP_FPS, interpTier: 0, distance: Infinity,
           onScreen: true, lastPoseUpdate: 0, poseUpdates: 0,
           velocity: { x: 0, z: 0, omega: 0, valid: false, t: 0 },
           collisionContact: { active: false, normal: null, at: 0 }
@@ -7263,6 +7261,8 @@
         remote.collisionContact.normal = null;
         remote.collisionContact.at = 0;
         remote.recvInterval = 0;
+        remote.recvJitter = 0;
+        remote.lastSampleT = 0;
         remote.snapshots.length = 0;
         remote.onScreen = true;
         remote.pose = { ...pose };
@@ -7369,18 +7369,34 @@
           remote.pose.x = x; remote.pose.y = y; remote.pose.z = z; remote.pose.h = h;
           remote.snapshots.length = 0;
           remote.recvInterval = 0;
+          remote.recvJitter = 0;
+          remote.lastSampleT = 0;
           remote.lastPoseUpdate = 0;
           remote.collisionContact.active = false;
           remote.collisionContact.normal = null;
           remote.collisionContact.at = 0;
         } else {
           const gap = now - previous.t;
-          if (!remote.recvInterval) remote.recvInterval = gap;
-          else if (gap < remote.recvInterval) remote.recvInterval = gap;
-          else remote.recvInterval += (gap - remote.recvInterval) * 0.12;
+          if (!remote.recvInterval) {
+            remote.recvInterval = gap;
+            remote.recvJitter = 0;
+          } else {
+            const priorInterval = remote.recvInterval;
+            remote.recvJitter += (Math.abs(gap - priorInterval) - remote.recvJitter) * 0.12;
+            // A real send-rate increase (for example 15 Hz -> 30 Hz when
+            // catching up) cuts the gap sharply; follow it at once. Ordinary
+            // WiFi jitter is only a small fractional change and must not
+            // reset the playback interval to the fastest outlier packet.
+            if (gap < priorInterval * 0.65) {
+              remote.recvInterval = gap;
+              remote.recvJitter *= 0.5;
+            } else {
+              remote.recvInterval += (gap - priorInterval) * 0.10;
+            }
+          }
         }
         remote.snapshots.push({ x, y, z, h, speed: remote.target.speed, steer: remote.target.steer, t: now });
-        const snapshotLimit = mpLocalNet ? MP_LOCAL_SNAPSHOT_LIMIT : 4;
+        const snapshotLimit = MP_SNAPSHOT_LIMIT;
         if (remote.snapshots.length > snapshotLimit) remote.snapshots.shift();
         remote.hasState = true;
         remote.lastRecv = now;
@@ -7403,7 +7419,8 @@
         mpSendNearest = d;
         if (mpLocalNet) {
           // Local rooms do not need the distance falloff: keeping every car
-          // at 60 Hz also keeps close racing and distant catch-up smooth.
+          // at 120 Hz (frame-rate limited) keeps close racing and distant
+          // catch-up smooth.
           mpSendTier = 0;
           if (mpSendHz !== MP_LOCAL_SEND_HZ) mpNextStateSendAt = 0;
           mpSendHz = MP_LOCAL_SEND_HZ;
@@ -7428,46 +7445,34 @@
         const dist = Math.hypot(remote.pose.x - cs.x, remote.pose.z - cs.z);
         remote.distance = dist;
         const visible = remote.onScreen !== false;
-        if (mpLocalNet) {
-          // Visible cars get a 120 Hz interpolation target. Off-screen cars
-          // still drop to 30 Hz so they do not consume extra render time.
-          if (visible) {
-            remote.interpTier = 0;
-            remote.interpFps = MP_LOCAL_INTERP_FPS;
-          } else {
-            remote.interpTier = MP_INTERP_TIERS.length - 1;
-            remote.interpFps = MP_INTERP_TIERS[remote.interpTier].fps;
-          }
-          return;
-        }
-        let raw = MP_INTERP_TIERS.length - 1;
-        if (visible) {
-          for (let i = 0; i < MP_INTERP_TIERS.length; i++) {
-            if (dist <= MP_INTERP_TIERS[i].maxDist) { raw = i; break; }
-          }
-        }
-        if (raw < remote.interpTier) {
-          if (dist <= MP_INTERP_TIERS[raw].maxDist * (1 - MP_TIER_HYSTERESIS)) remote.interpTier = raw;
-        } else if (raw > remote.interpTier) {
-          const boundary = MP_INTERP_TIERS[remote.interpTier].maxDist;
-          if (!Number.isFinite(boundary) || !visible || dist >= boundary * (1 + MP_TIER_HYSTERESIS)) {
-            remote.interpTier = raw;
-          }
-        }
-        remote.interpFps = MP_INTERP_TIERS[remote.interpTier].fps;
+        // Keep visible cars at a steady 120 FPS in every room. Switching the
+        // interpolation rate at distance/visibility boundaries was itself a
+        // visible stepping source during fast passes. Only truly off-screen
+        // cars drop to 30 FPS to save render cost.
+        remote.interpTier = visible ? 0 : 1;
+        remote.interpFps = visible ? MP_VISIBLE_INTERP_FPS : MP_OFFSCREEN_INTERP_FPS;
       }
 
       function mpInterpolateRemotePose(remote, now) {
         const snaps = remote.snapshots;
         if (!snaps.length) return;
         const latest = snaps[snaps.length - 1];
-        // 60 Hz local streams arrive every ~16.7 ms; clamping the interval to
-        // 33 ms would add an unnecessary extra frame of interpolation delay.
-        const interval = Math.max(12, Math.min(1500, remote.recvInterval || 66));
-        // Slightly more than one snapshot interval of delay gives smooth
-        // interpolation and absorbs normal jitter. If the stream stalls,
-        // extrapolate briefly using the last reported speed.
-        const sampleT = now - interval * 1.12;
+        // Use the smoothed arrival interval, not the fastest packet gap. The
+        // previous code anchored playback to the minimum gap; on a jittery
+        // link that put the playhead past the latest snapshot, so the car
+        // extrapolated and then snapped back when the next packet arrived.
+        // Visible cars now run at 120 FPS (90–120 Hz upload), so a 1.35x
+        // interval plus wall-clock jitter margin is still only a few frames.
+        const interval = Math.max(8, Math.min(1500, remote.recvInterval || 66));
+        const jitter = Math.max(0, Math.min(120, remote.recvJitter || 0));
+        const delay = interval * 1.35 + jitter * 1.5 + 2;
+        let sampleT = now - delay;
+        // A changing delay must never rewind the playhead: at 300 km/h even a
+        // 10 ms rewind looks like the car moving backwards for a frame.
+        if (remote.lastSampleT && sampleT < remote.lastSampleT) sampleT = remote.lastSampleT;
+        remote.lastSampleT = sampleT;
+        // If the stream truly stalls, extrapolate briefly using the last
+        // reported speed.
         if (sampleT >= latest.t) {
           const ahead = Math.min(0.25, (sampleT - latest.t) / 1000);
           const spdMs = (Number(latest.speed) || 0) / 3.6;
@@ -9911,7 +9916,15 @@
                 distance: Number.isFinite(remote.distance) ? Number(remote.distance.toFixed(2)) : null,
                 onScreen: remote.onScreen !== false,
                 updates: remote.poseUpdates || 0,
-                snapshots: remote.snapshots ? remote.snapshots.length : 0
+                snapshots: remote.snapshots ? remote.snapshots.length : 0,
+                recvInterval: Number((remote.recvInterval || 0).toFixed(2)),
+                recvJitter: Number((remote.recvJitter || 0).toFixed(2)),
+                pose: {
+                  x: remote.pose.x,
+                  y: remote.pose.y,
+                  z: remote.pose.z,
+                  h: remote.pose.h
+                }
               }));
             },
             get collision() {
